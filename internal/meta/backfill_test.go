@@ -75,7 +75,7 @@ func TestSyncHistoryResumesAcrossRuns(t *testing.T) {
 	s := openStore(t)
 	thread := store.Thread{ID: 1, Title: "Dana"}
 	a := archive(9)
-	res, err := syncHistory(ctx, s, thread, a.fetch, 2, 0)
+	res, err := syncHistory(ctx, s, thread, a.fetch, 2, 0, nil)
 	if err != nil || res.pages != 2 || messageCount(t, s) != 4 {
 		t.Fatalf("first run: res %+v err %v count %d", res, err, messageCount(t, s))
 	}
@@ -84,7 +84,7 @@ func TestSyncHistoryResumesAcrossRuns(t *testing.T) {
 		t.Fatalf("state after first run: %+v found %v", state, found)
 	}
 	a.calls = nil
-	if _, err := syncHistory(ctx, s, thread, a.fetch, 10, 0); err != nil {
+	if _, err := syncHistory(ctx, s, thread, a.fetch, 10, 0, nil); err != nil {
 		t.Fatalf("second run: %v", err)
 	}
 	if a.calls[1] != 6000 {
@@ -95,7 +95,7 @@ func TestSyncHistoryResumesAcrossRuns(t *testing.T) {
 		t.Fatalf("after second run: state %+v count %d", state, messageCount(t, s))
 	}
 	a.calls = nil
-	if _, err := syncHistory(ctx, s, thread, a.fetch, 10, 0); err != nil {
+	if _, err := syncHistory(ctx, s, thread, a.fetch, 10, 0, nil); err != nil {
 		t.Fatalf("third run: %v", err)
 	}
 	if len(a.calls) != 1 {
@@ -109,14 +109,14 @@ func TestSyncHistoryCatchesUpNewMessages(t *testing.T) {
 	s := openStore(t)
 	thread := store.Thread{ID: 1, Title: "Dana"}
 	a := archive(4)
-	if _, err := syncHistory(ctx, s, thread, a.fetch, 10, 0); err != nil {
+	if _, err := syncHistory(ctx, s, thread, a.fetch, 10, 0, nil); err != nil {
 		t.Fatalf("initial: %v", err)
 	}
 	for i := 5; i <= 10; i++ {
 		a.times = append(a.times, int64(i*1000))
 	}
 	a.calls = nil
-	if _, err := syncHistory(ctx, s, thread, a.fetch, 10, 0); err != nil {
+	if _, err := syncHistory(ctx, s, thread, a.fetch, 10, 0, nil); err != nil {
 		t.Fatalf("catch-up: %v", err)
 	}
 	if messageCount(t, s) != 10 {
@@ -139,7 +139,7 @@ func TestSyncHistoryKeepsProgressOnErrors(t *testing.T) {
 	a := archive(9)
 	a.failAt = 3
 	a.failures = 1
-	res, err := syncHistory(ctx, s, thread, a.fetch, 10, 0)
+	res, err := syncHistory(ctx, s, thread, a.fetch, 10, 0, nil)
 	if err == nil || res.pages != 2 || res.failed != 2 {
 		t.Fatalf("res %+v err %v", res, err)
 	}
@@ -203,7 +203,7 @@ func TestSyncHistorySkipsUpToDateHead(t *testing.T) {
 			ctx := context.Background()
 			s := openStore(t)
 			a := archive(4)
-			if _, err := syncHistory(ctx, s, store.Thread{ID: 1, Title: "Dana"}, a.fetch, 10, 0); err != nil {
+			if _, err := syncHistory(ctx, s, store.Thread{ID: 1, Title: "Dana"}, a.fetch, 10, 0, nil); err != nil {
 				t.Fatalf("seed: %v", err)
 			}
 			if !tt.reachedStart {
@@ -214,7 +214,7 @@ func TestSyncHistorySkipsUpToDateHead(t *testing.T) {
 			a.times = append(a.times, tt.extraTimes...)
 			a.calls = nil
 			thread := store.Thread{ID: 1, Title: "Dana", UpdatedAt: time.UnixMilli(tt.updatedAtMS)}
-			res, err := syncHistory(ctx, s, thread, a.fetch, 10, 0)
+			res, err := syncHistory(ctx, s, thread, a.fetch, 10, 0, nil)
 			if err != nil {
 				t.Fatalf("syncHistory: %v", err)
 			}

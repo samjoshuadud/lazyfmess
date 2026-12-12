@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
@@ -16,6 +17,7 @@ import (
 
 const (
 	historyPageSize  = 50
+	historyWorkers   = 4
 	threadBatchDelay = 500 * time.Millisecond
 	threadBatchLimit = 40
 )
@@ -109,6 +111,12 @@ func (c *Client) UnlockHistory(ctx context.Context, pin string) error {
 }
 
 func (c *Client) saveHistoryDevice(device *securehistory.Device) error {
+	c.historyMu.Lock()
+	defer c.historyMu.Unlock()
+	return c.saveHistoryDeviceLocked(device)
+}
+
+func (c *Client) saveHistoryDeviceLocked(device *securehistory.Device) error {
 	if device == nil || device.ID == "" {
 		return nil
 	}
@@ -119,10 +127,34 @@ func (c *Client) saveHistoryDevice(device *securehistory.Device) error {
 	if err := session.SaveHistoryDevice(c.dataDir, data); err != nil {
 		return err
 	}
-	c.historyMu.Lock()
 	c.historyDevice = device
-	c.historyMu.Unlock()
 	return nil
+}
+
+func (c *Client) applyHistoryEpochs(epochs *securehistory.EpochDerivationSet) (*securehistory.Device, error) {
+	c.historyMu.Lock()
+	defer c.historyMu.Unlock()
+	if c.historyDevice == nil || c.historyDevice.ID == "" {
+		return nil, errNoHistoryDevice
+	}
+	allKnown := true
+	for _, edge := range epochs.Edges {
+		if _, ok := c.historyDevice.Epochs[edge.To.ID]; !ok {
+			allKnown = false
+			break
+		}
+	}
+	if allKnown {
+		return c.historyDevice, nil
+	}
+	updated, err := c.historyDevice.WithEpochs(epochs)
+	if err != nil {
+		return nil, fmt.Errorf("apply history epochs: %w", err)
+	}
+	if err := c.saveHistoryDeviceLocked(updated); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 type inboxBatch struct {
@@ -247,6 +279,16 @@ func recordInboxBatchUpdates(ctx context.Context, s *store.Store, tbl *table.LST
 	return changed, nil
 }
 
+func (c *Client) historyFetcher(s *store.Store, thread store.Thread) (pageFetcher, bool, bool) {
+	if !table.ThreadType(thread.ThreadType).IsWhatsApp() {
+		return c.socketPages(s, thread), false, true
+	}
+	if !c.HasHistoryDevice() {
+		return nil, true, false
+	}
+	return c.encryptedPages(thread), true, true
+}
+
 func (c *Client) SyncThreadHistory(ctx context.Context, s *store.Store, thread store.Thread) error {
 	if err := c.waitReady(ctx); err != nil {
 		return err
@@ -254,22 +296,12 @@ func (c *Client) SyncThreadHistory(ctx context.Context, s *store.Store, thread s
 	if c == nil || s == nil || thread.ID == 0 {
 		return nil
 	}
-	fetch, ok := c.historyFetcher(s, thread)
+	fetch, _, ok := c.historyFetcher(s, thread)
 	if !ok {
 		return nil
 	}
-	res, err := syncHistory(ctx, s, thread, fetch, historyPagesPerChat, historyPageDelay)
+	res, err := syncHistory(ctx, s, thread, fetch, historyPagesPerChat, historyPageDelay, nil)
 	return historyError(thread, res, err)
-}
-
-func (c *Client) historyFetcher(s *store.Store, thread store.Thread) (pageFetcher, bool) {
-	if !table.ThreadType(thread.ThreadType).IsWhatsApp() {
-		return c.socketPages(s, thread), true
-	}
-	if !c.HasHistoryDevice() {
-		return nil, false
-	}
-	return c.encryptedPages(thread), true
 }
 
 func (c *Client) SyncAllHistory(ctx context.Context, s *store.Store, progress func(done, total int)) error {
@@ -280,35 +312,168 @@ func (c *Client) SyncAllHistory(ctx context.Context, s *store.Store, progress fu
 	if err != nil {
 		return err
 	}
-	var errs []error
-	remaining := historyPagesPerRun
-	for i, thread := range threads {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	return syncAllThreads(
+		ctx,
+		s,
+		threads,
+		func(t store.Thread) (pageFetcher, bool, bool) { return c.historyFetcher(s, t) },
+		historyWorkers,
+		historyPagesPerChat,
+		historyPagesPerRun,
+		historyPageDelay,
+		progress,
+	)
+}
+
+type pageQuota struct {
+	mu        sync.Mutex
+	remaining int
+}
+
+func (q *pageQuota) take() bool {
+	if q == nil {
+		return true
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.remaining <= 0 {
+		return false
+	}
+	q.remaining--
+	return true
+}
+
+func (q *pageQuota) exhausted() bool {
+	if q == nil {
+		return false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.remaining <= 0
+}
+
+func syncAllThreads(
+	ctx context.Context,
+	s *store.Store,
+	threads []store.Thread,
+	fetcherFor func(store.Thread) (pageFetcher, bool, bool),
+	workers int,
+	pagesPerChat int,
+	pagesPerRun int,
+	delay time.Duration,
+	progress func(done, total int),
+) error {
+	if len(threads) == 0 {
 		if progress != nil {
-			progress(i, len(threads))
+			progress(0, 0)
 		}
-		if remaining <= 0 {
-			break
-		}
-		fetch, ok := c.historyFetcher(s, thread)
+		return nil
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if progress != nil {
+		progress(0, len(threads))
+	}
+	type threadJob struct {
+		thread store.Thread
+		fetch  pageFetcher
+	}
+	var parallel, serial []threadJob
+	var skipped int
+	for _, t := range threads {
+		fetch, concurrent, ok := fetcherFor(t)
 		if !ok {
+			skipped++
 			continue
 		}
-		res, err := syncHistory(ctx, s, thread, fetch, min(historyPagesPerChat, remaining), historyPageDelay)
-		remaining -= res.pages
-		if err := historyError(thread, res, err); err != nil {
-			errs = append(errs, err)
+		job := threadJob{thread: t, fetch: fetch}
+		if concurrent {
+			parallel = append(parallel, job)
+		} else {
+			serial = append(serial, job)
 		}
-		if res.pages == 0 {
-			continue
+	}
+	quota := &pageQuota{remaining: pagesPerRun}
+	var progressMu sync.Mutex
+	completed := skipped
+	reportProgress := func() {
+		progressMu.Lock()
+		completed++
+		done := completed
+		if progress != nil {
+			progress(done, len(threads))
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(historyPageDelay):
+		progressMu.Unlock()
+	}
+	if skipped > 0 && progress != nil {
+		progressMu.Lock()
+		progress(completed, len(threads))
+		progressMu.Unlock()
+	}
+	var errMu sync.Mutex
+	var errs []error
+	recordErr := func(err error) {
+		if err == nil {
+			return
 		}
+		errMu.Lock()
+		errs = append(errs, err)
+		errMu.Unlock()
+	}
+	runJob := func(job threadJob) bool {
+		if ctx.Err() != nil || quota.exhausted() {
+			return false
+		}
+		res, err := syncHistory(ctx, s, job.thread, job.fetch, pagesPerChat, delay, quota)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+		recordErr(historyError(job.thread, res, err))
+		reportProgress()
+		if res.pages > 0 && delay > 0 && !quota.exhausted() {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(delay):
+			}
+		}
+		return true
+	}
+	var wg sync.WaitGroup
+	if len(parallel) > 0 {
+		jobs := make(chan threadJob, len(parallel))
+		for _, job := range parallel {
+			jobs <- job
+		}
+		close(jobs)
+		n := min(workers, len(parallel))
+		for range n {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for job := range jobs {
+					if !runJob(job) {
+						return
+					}
+				}
+			}()
+		}
+	}
+	if len(serial) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, job := range serial {
+				if !runJob(job) {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if progress != nil {
 		progress(len(threads), len(threads))

@@ -3,9 +3,14 @@ package meta
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+
+	"lazyfmess/internal/store"
 )
 
 func inboxTable(threads ...struct {
@@ -115,5 +120,136 @@ func TestSyncInboxBatchesDoesNotMarkSyncedOnError(t *testing.T) {
 	}
 	if synced, err := s.InboxSynced(ctx); err != nil || synced {
 		t.Fatalf("failed sync must not mark inbox synced: %v err %v", synced, err)
+	}
+}
+
+func TestSyncAllThreadsRunsParallelAndRespectsQuota(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+
+	var threads []store.Thread
+	for i := int64(1); i <= 6; i++ {
+		th := store.Thread{ID: i, Title: fmt.Sprintf("Chat %d", i)}
+		if err := s.UpsertThread(ctx, th); err != nil {
+			t.Fatalf("UpsertThread: %v", err)
+		}
+		threads = append(threads, th)
+	}
+
+	var inFlight, maxInFlight, totalPages atomic.Int64
+	gate := make(chan struct{})
+	reached := make(chan struct{}, 3)
+
+	fetcherFor := func(th store.Thread) (pageFetcher, bool, bool) {
+		return func(_ context.Context, before int64) (historyPage, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if cur >= 2 {
+				select {
+				case reached <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-gate:
+			case <-time.After(15 * time.Millisecond):
+			}
+			inFlight.Add(-1)
+			totalPages.Add(1)
+			ts := int64(1000)
+			if before > 0 && before < 10000 {
+				ts = before - 100
+			}
+			return historyPage{
+				messages: []store.Message{{
+					ID:        fmt.Sprintf("t%d-%d", th.ID, ts),
+					ThreadID:  th.ID,
+					SenderID:  2,
+					Text:      "hi",
+					Timestamp: time.UnixMilli(ts),
+				}},
+				before: ts,
+				more:   true,
+			}, nil
+		}, true, true
+	}
+
+	go func() {
+		<-reached
+		close(gate)
+	}()
+
+	var lastDone, lastTotal int
+	err := syncAllThreads(ctx, s, threads, fetcherFor, 3, 5, 7, 0, func(done, total int) {
+		if done < lastDone {
+			t.Errorf("progress went backwards: %d -> %d", lastDone, done)
+		}
+		lastDone, lastTotal = done, total
+	})
+	if err != nil {
+		t.Fatalf("syncAllThreads: %v", err)
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected concurrent fetches, maxInFlight=%d", maxInFlight.Load())
+	}
+	if totalPages.Load() != 7 {
+		t.Fatalf("total pages=%d, want exact quota 7", totalPages.Load())
+	}
+	if lastDone != len(threads) || lastTotal != len(threads) {
+		t.Fatalf("final progress: %d/%d, want %d/%d", lastDone, lastTotal, len(threads), len(threads))
+	}
+}
+
+func TestSyncAllThreadsSerializesNonConcurrent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openStore(t)
+
+	var threads []store.Thread
+	for i := int64(1); i <= 4; i++ {
+		th := store.Thread{ID: i, Title: fmt.Sprintf("Socket %d", i)}
+		if err := s.UpsertThread(ctx, th); err != nil {
+			t.Fatalf("UpsertThread: %v", err)
+		}
+		threads = append(threads, th)
+	}
+
+	var inFlight, maxInFlight atomic.Int64
+	fetcherFor := func(th store.Thread) (pageFetcher, bool, bool) {
+		return func(_ context.Context, _ int64) (historyPage, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+			inFlight.Add(-1)
+			return historyPage{
+				messages: []store.Message{{
+					ID:        fmt.Sprintf("s%d", th.ID),
+					ThreadID:  th.ID,
+					SenderID:  2,
+					Text:      "hi",
+					Timestamp: time.UnixMilli(1000),
+				}},
+				before: 1000,
+				more:   false,
+			}, nil
+		}, false, true
+	}
+
+	if err := syncAllThreads(ctx, s, threads, fetcherFor, 4, 5, 20, 0, nil); err != nil {
+		t.Fatalf("syncAllThreads: %v", err)
+	}
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("serial threads ran concurrently: maxInFlight=%d", maxInFlight.Load())
 	}
 }

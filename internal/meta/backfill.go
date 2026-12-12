@@ -36,7 +36,7 @@ type historyResult struct {
 	failed int
 }
 
-func syncHistory(ctx context.Context, s *store.Store, thread store.Thread, fetch pageFetcher, budget int, delay time.Duration) (historyResult, error) {
+func syncHistory(ctx context.Context, s *store.Store, thread store.Thread, fetch pageFetcher, budget int, delay time.Duration, quota *pageQuota) (historyResult, error) {
 	var res historyResult
 	now := time.Now().Add(time.Minute).UnixMilli()
 	state, found, err := s.HistoryState(ctx, thread.ID)
@@ -47,29 +47,37 @@ func syncHistory(ctx context.Context, s *store.Store, thread store.Thread, fetch
 	if err != nil {
 		return res, err
 	}
-	page := func(before int64) (historyPage, error) {
-		if res.pages > 0 {
+	quotaHit := false
+	page := func(before int64) (historyPage, bool, error) {
+		if !quota.take() {
+			quotaHit = true
+			return historyPage{}, false, nil
+		}
+		if res.pages > 0 && delay > 0 {
 			select {
 			case <-ctx.Done():
-				return historyPage{}, ctx.Err()
+				return historyPage{}, false, ctx.Err()
 			case <-time.After(delay):
 			}
 		}
 		p, err := fetch(ctx, before)
 		if err != nil {
-			return p, err
+			return p, false, err
 		}
 		res.pages++
 		res.failed += p.failed
-		return p, storeHistoryPage(ctx, s, thread, p.messages, p.reactions)
+		return p, true, storeHistoryPage(ctx, s, thread, p.messages, p.reactions)
 	}
 	upToDate := thread.UpdatedAt.UnixMilli() > 0 && thread.UpdatedAt.UnixMilli() <= newest.UnixMilli()
 	if found && have && !upToDate {
 		before := now
 		for res.pages < budget {
-			p, err := page(before)
+			p, ok, err := page(before)
 			if err != nil {
 				return res, err
+			}
+			if !ok {
+				return res, nil
 			}
 			if !p.more || p.before >= before || len(p.messages) == 0 || oldestMS(p.messages) <= newest.UnixMilli() {
 				break
@@ -77,7 +85,7 @@ func syncHistory(ctx context.Context, s *store.Store, thread store.Thread, fetch
 			before = p.before
 		}
 	}
-	if found && state.ReachedStart {
+	if quotaHit || (found && state.ReachedStart) {
 		return res, nil
 	}
 	cursor := now
@@ -85,9 +93,12 @@ func syncHistory(ctx context.Context, s *store.Store, thread store.Thread, fetch
 		cursor = state.Before.UnixMilli()
 	}
 	for res.pages < budget {
-		p, err := page(cursor)
+		p, ok, err := page(cursor)
 		if err != nil {
 			return res, err
+		}
+		if !ok {
+			return res, nil
 		}
 		reached := !p.more || p.before >= cursor
 		if !reached {
@@ -155,11 +166,8 @@ func (c *Client) encryptedPages(thread store.Thread) pageFetcher {
 			return historyPage{}, fmt.Errorf("fetch encrypted history: %w", err)
 		}
 		if r.Epochs != nil && len(r.Epochs.Edges) > 0 {
-			updated, err := device.WithEpochs(r.Epochs)
+			updated, err := c.applyHistoryEpochs(r.Epochs)
 			if err != nil {
-				return historyPage{}, fmt.Errorf("apply history epochs: %w", err)
-			}
-			if err := c.saveHistoryDevice(updated); err != nil {
 				return historyPage{}, err
 			}
 			device = updated
