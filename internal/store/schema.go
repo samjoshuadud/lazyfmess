@@ -7,7 +7,16 @@ import (
 	"time"
 )
 
+const schemaVersion = 1
+
 func (s *Store) migrate(ctx context.Context) error {
+	var version int
+	if err := s.q.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	if version >= schemaVersion {
+		return nil
+	}
 	const schema = `
 CREATE TABLE IF NOT EXISTS threads (
 	id INTEGER PRIMARY KEY,
@@ -108,6 +117,9 @@ FROM (
 WHERE newest.thread_id = threads.id AND newest.ts > threads.updated_at_ms
 `); err != nil {
 		return fmt.Errorf("repair thread activity: %w", err)
+	}
+	if _, err := s.q.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
+		return fmt.Errorf("set schema version: %w", err)
 	}
 	return nil
 }

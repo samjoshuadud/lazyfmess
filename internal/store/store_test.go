@@ -398,18 +398,36 @@ func TestMigrateRepairsStaleThreadActivity(t *testing.T) {
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO threads (id, title, last_preview, updated_at_ms) VALUES (9, 'Old', 'stale', 10)`); err != nil {
 		t.Fatalf("insert stale thread: %v", err)
 	}
+	if _, err := s.db.ExecContext(ctx, `PRAGMA user_version = 0`); err != nil {
+		t.Fatalf("reset schema version: %v", err)
+	}
 	s.Close()
 	s, err = Open(ctx, dir)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	defer s.Close()
 	got, err := s.GetThread(ctx, 9)
 	if err != nil {
 		t.Fatalf("GetThread: %v", err)
 	}
 	if got.UpdatedAt.UnixMilli() != 5_000 || got.LastPreview != "newest text" {
 		t.Fatalf("repaired thread: %+v", got)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE threads SET updated_at_ms = 10, last_preview = 'stale' WHERE id = 9`); err != nil {
+		t.Fatalf("make thread stale again: %v", err)
+	}
+	s.Close()
+	s, err = Open(ctx, dir)
+	if err != nil {
+		t.Fatalf("second reopen: %v", err)
+	}
+	defer s.Close()
+	got, err = s.GetThread(ctx, 9)
+	if err != nil {
+		t.Fatalf("GetThread after second reopen: %v", err)
+	}
+	if got.UpdatedAt.UnixMilli() != 10 {
+		t.Fatalf("expected migrated database to skip startup repair scan, got %d", got.UpdatedAt.UnixMilli())
 	}
 }
 

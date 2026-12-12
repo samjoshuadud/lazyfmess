@@ -74,7 +74,7 @@ type Store struct {
 
 func Open(ctx context.Context, dataDir string) (*Store, error) {
 	params := url.Values{}
-	for _, pragma := range []string{"journal_mode(WAL)", "synchronous(NORMAL)", "busy_timeout(5000)"} {
+	for _, pragma := range []string{"journal_mode(WAL)", "synchronous(NORMAL)", "busy_timeout(5000)", "temp_store(MEMORY)", "cache_size(-16000)"} {
 		params.Add("_pragma", pragma)
 	}
 	params.Set("_txlock", "immediate")
