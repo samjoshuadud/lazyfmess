@@ -78,3 +78,47 @@ SELECT MIN(timestamp_ms), MAX(timestamp_ms) FROM messages WHERE thread_id = ? AN
 	}
 	return time.UnixMilli(minMS.Int64), time.UnixMilli(maxMS.Int64), true, nil
 }
+
+func (s *Store) InboxSynced(ctx context.Context) (bool, error) {
+	var value string
+	err := s.q.QueryRowContext(ctx, `SELECT value FROM sync_meta WHERE key = 'inbox_synced'`).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inbox synced: %w", err)
+	}
+	return value == "1", nil
+}
+
+func (s *Store) SetInboxSynced(ctx context.Context, synced bool) error {
+	value := "0"
+	if synced {
+		value = "1"
+	}
+	_, err := s.q.ExecContext(ctx, `
+INSERT INTO sync_meta (key, value) VALUES ('inbox_synced', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value
+`, value)
+	if err != nil {
+		return fmt.Errorf("set inbox synced: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ThreadActivity(ctx context.Context) (map[int64]int64, error) {
+	rows, err := s.q.QueryContext(ctx, `SELECT id, updated_at_ms FROM threads`)
+	if err != nil {
+		return nil, fmt.Errorf("thread activity: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64]int64)
+	for rows.Next() {
+		var id, updatedMS int64
+		if err := rows.Scan(&id, &updatedMS); err != nil {
+			return nil, fmt.Errorf("scan thread activity: %w", err)
+		}
+		out[id] = updatedMS
+	}
+	return out, rows.Err()
+}

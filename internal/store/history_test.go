@@ -76,3 +76,29 @@ func TestMessageTimeRange(t *testing.T) {
 		t.Fatalf("range: %v %v ok %v err %v", oldest.UnixMilli(), newest.UnixMilli(), ok, err)
 	}
 }
+
+func TestInboxSyncedAndThreadActivity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	if synced, err := s.InboxSynced(ctx); err != nil || synced {
+		t.Fatalf("initial InboxSynced: %v err %v", synced, err)
+	}
+	if err := s.SetInboxSynced(ctx, true); err != nil {
+		t.Fatalf("SetInboxSynced: %v", err)
+	}
+	if synced, err := s.InboxSynced(ctx); err != nil || !synced {
+		t.Fatalf("after SetInboxSynced(true): %v err %v", synced, err)
+	}
+	if err := s.UpsertThread(ctx, Thread{ID: 10, Title: "Ada", UpdatedAt: time.UnixMilli(7000)}); err != nil {
+		t.Fatalf("UpsertThread: %v", err)
+	}
+	activity, err := s.ThreadActivity(ctx)
+	if err != nil || activity[10] != 7000 {
+		t.Fatalf("ThreadActivity: %v err %v", activity, err)
+	}
+}

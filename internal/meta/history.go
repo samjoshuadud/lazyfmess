@@ -16,7 +16,7 @@ import (
 
 const (
 	historyPageSize  = 50
-	threadBatchDelay = 2 * time.Second
+	threadBatchDelay = 500 * time.Millisecond
 	threadBatchLimit = 40
 )
 
@@ -125,39 +125,126 @@ func (c *Client) saveHistoryDevice(device *securehistory.Device) error {
 	return nil
 }
 
-func (c *Client) SyncInboxThreads(ctx context.Context, s *store.Store) error {
+type inboxBatch struct {
+	tbl           *table.LSTable
+	hasMoreBefore bool
+	minThreadKey  int64
+}
+
+type inboxBatchFetcher func(ctx context.Context) (inboxBatch, error)
+
+func (c *Client) SyncInboxThreads(ctx context.Context, s *store.Store, onBatch func()) error {
 	if err := c.waitReady(ctx); err != nil {
 		return err
 	}
 	if c == nil || c.mx == nil || s == nil {
 		return nil
 	}
+	fetch := func(ctx context.Context) (inboxBatch, error) {
+		keyStore, tbl, err := c.mx.FetchMoreThreads(ctx, 1)
+		if err != nil {
+			return inboxBatch{}, fmt.Errorf("fetch more threads: %w", err)
+		}
+		b := inboxBatch{tbl: tbl}
+		if keyStore != nil {
+			b.hasMoreBefore = keyStore.HasMoreBefore
+			b.minThreadKey = keyStore.MinThreadKey
+		}
+		return b, nil
+	}
+	return syncInboxBatches(ctx, s, fetch, threadBatchLimit, threadBatchDelay, onBatch)
+}
+
+func syncInboxBatches(ctx context.Context, s *store.Store, fetch inboxBatchFetcher, limit int, delay time.Duration, onBatch func()) error {
+	inboxSynced, err := s.InboxSynced(ctx)
+	if err != nil {
+		return err
+	}
+	known, err := s.ThreadActivity(ctx)
+	if err != nil {
+		return err
+	}
 	var prevMin int64
-	for batch := 0; batch < threadBatchLimit; batch++ {
+	for batch := 0; batch < limit; batch++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		keyStore, tbl, err := c.mx.FetchMoreThreads(ctx, 1)
+		if batch > 0 && delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		b, err := fetch(ctx)
 		if err != nil {
-			return fmt.Errorf("fetch more threads: %w", err)
-		}
-		if tbl == nil {
-			return nil
-		}
-		if err := ApplyTable(ctx, s, tbl); err != nil {
 			return err
 		}
-		if keyStore == nil || !keyStore.HasMoreBefore || keyStore.MinThreadKey == prevMin {
+		if b.tbl == nil {
+			break
+		}
+		if err := ApplyTable(ctx, s, b.tbl); err != nil {
+			return err
+		}
+		changed, err := recordInboxBatchUpdates(ctx, s, b.tbl, known)
+		if err != nil {
+			return err
+		}
+		if changed && onBatch != nil {
+			onBatch()
+		}
+		if inboxSynced && !changed {
 			return nil
 		}
-		prevMin = keyStore.MinThreadKey
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(threadBatchDelay):
+		if !b.hasMoreBefore || b.minThreadKey == prevMin {
+			break
 		}
+		prevMin = b.minThreadKey
+	}
+	if !inboxSynced {
+		return s.SetInboxSynced(ctx, true)
 	}
 	return nil
+}
+
+func recordInboxBatchUpdates(ctx context.Context, s *store.Store, tbl *table.LSTable, known map[int64]int64) (bool, error) {
+	changed := false
+	check := func(id, activityMS int64) {
+		if id == 0 {
+			return
+		}
+		prev, ok := known[id]
+		if !ok || activityMS > prev {
+			changed = true
+			known[id] = max(prev, activityMS)
+		}
+	}
+	for _, hybrid := range tbl.LSVerifyHybridThreadExists {
+		if hybrid != nil {
+			check(hybrid.ThreadJID, hybrid.LastActivityTimestampMS)
+		}
+	}
+	for _, thread := range tbl.LSDeleteThenInsertThread {
+		if thread == nil {
+			continue
+		}
+		id, err := resolveThreadKey(ctx, s, thread.ThreadKey)
+		if err != nil {
+			return false, err
+		}
+		check(id, thread.LastActivityTimestampMs)
+	}
+	for _, thread := range tbl.LSUpdateOrInsertThread {
+		if thread == nil {
+			continue
+		}
+		id, err := resolveThreadKey(ctx, s, thread.ThreadKey)
+		if err != nil {
+			return false, err
+		}
+		check(id, thread.LastActivityTimestampMs)
+	}
+	return changed, nil
 }
 
 func (c *Client) SyncThreadHistory(ctx context.Context, s *store.Store, thread store.Thread) error {

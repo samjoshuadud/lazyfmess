@@ -172,8 +172,7 @@ func connect(ctx context.Context, client *meta.Client, db *store.Store) error {
 }
 
 func syncHistoryBackground(ctx context.Context, client *meta.Client, db *store.Store, app *ui.App) error {
-	inboxErr := client.SyncInboxThreads(ctx, db)
-	app.Notify()
+	inboxErr := client.SyncInboxThreads(ctx, db, app.Notify)
 	historyErr := client.SyncAllHistory(ctx, db, func(done, total int) {
 		app.SyncProgress(done, total)
 		app.Notify()

@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 func (s *Store) migrate(ctx context.Context) error {
 	var version int
@@ -17,6 +17,28 @@ func (s *Store) migrate(ctx context.Context) error {
 	if version >= schemaVersion {
 		return nil
 	}
+	if version < 1 {
+		if err := s.migrateV1(ctx); err != nil {
+			return err
+		}
+	}
+	if version < 2 {
+		if _, err := s.q.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS sync_meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+`); err != nil {
+			return fmt.Errorf("migrate sync_meta: %w", err)
+		}
+	}
+	if _, err := s.q.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
+		return fmt.Errorf("set schema version: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) migrateV1(ctx context.Context) error {
 	const schema = `
 CREATE TABLE IF NOT EXISTS threads (
 	id INTEGER PRIMARY KEY,
@@ -117,9 +139,6 @@ FROM (
 WHERE newest.thread_id = threads.id AND newest.ts > threads.updated_at_ms
 `); err != nil {
 		return fmt.Errorf("repair thread activity: %w", err)
-	}
-	if _, err := s.q.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
-		return fmt.Errorf("set schema version: %w", err)
 	}
 	return nil
 }
