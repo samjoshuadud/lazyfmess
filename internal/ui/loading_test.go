@@ -83,3 +83,50 @@ func TestBackgroundSyncShowsActivity(t *testing.T) {
 		t.Fatalf("after sync: syncing %v inFlight %d", m.syncing, m.inFlight)
 	}
 }
+
+func TestThreadRefreshSkipsUnrelatedMessages(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		msg          tea.Msg
+		wantMessages bool
+	}{
+		{name: "threads only", msg: ThreadRefreshMsg{}, wantMessages: false},
+		{name: "other thread", msg: ThreadRefreshMsg{ThreadID: 2}, wantMessages: false},
+		{name: "selected thread", msg: ThreadRefreshMsg{ThreadID: 1}, wantMessages: true},
+		{name: "full refresh", msg: RefreshMsg{}, wantMessages: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			m := newTestModel(t, 2, 1)
+			m.selectedID = 1
+			beforeLoads := m.loads.Load()
+			model, cmd := m.Update(tt.msg)
+			m = model.(Model)
+			if cmd == nil || !m.refreshQueued {
+				t.Fatal("expected refresh tick to be queued")
+			}
+			model, cmd = m.Update(refreshNowMsg{})
+			m = model.(Model)
+			if cmd == nil {
+				t.Fatal("expected reload command")
+			}
+			gotMessages := false
+			for _, msg := range runCmd(cmd) {
+				if _, ok := msg.(messagesLoadedMsg); ok {
+					gotMessages = true
+				}
+			}
+			if gotMessages != tt.wantMessages {
+				t.Fatalf("reloaded messages=%v, want %v", gotMessages, tt.wantMessages)
+			}
+			if tt.wantMessages && m.loads.Load() <= beforeLoads {
+				t.Fatal("expected message load sequence to advance")
+			}
+			if !tt.wantMessages && m.loads.Load() != beforeLoads {
+				t.Fatal("unrelated refresh should not query messages")
+			}
+		})
+	}
+}

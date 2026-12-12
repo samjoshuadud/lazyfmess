@@ -186,11 +186,15 @@ func TestSyncAllThreadsRunsParallelAndRespectsQuota(t *testing.T) {
 	}()
 
 	var lastDone, lastTotal int
-	err := syncAllThreads(ctx, s, threads, fetcherFor, 3, 5, 7, 0, func(done, total int) {
-		if done < lastDone {
-			t.Errorf("progress went backwards: %d -> %d", lastDone, done)
+	var changedCount int
+	err := syncAllThreads(ctx, s, threads, fetcherFor, 3, 5, 7, 0, func(p SyncProgress) {
+		if p.Done < lastDone {
+			t.Errorf("progress went backwards: %d -> %d", lastDone, p.Done)
 		}
-		lastDone, lastTotal = done, total
+		if p.Changed && p.ThreadID != 0 {
+			changedCount++
+		}
+		lastDone, lastTotal = p.Done, p.Total
 	})
 	if err != nil {
 		t.Fatalf("syncAllThreads: %v", err)
@@ -200,6 +204,9 @@ func TestSyncAllThreadsRunsParallelAndRespectsQuota(t *testing.T) {
 	}
 	if totalPages.Load() != 7 {
 		t.Fatalf("total pages=%d, want exact quota 7", totalPages.Load())
+	}
+	if changedCount == 0 {
+		t.Fatal("expected changed progress reports for synced threads")
 	}
 	if lastDone != len(threads) || lastTotal != len(threads) {
 		t.Fatalf("final progress: %d/%d, want %d/%d", lastDone, lastTotal, len(threads), len(threads))

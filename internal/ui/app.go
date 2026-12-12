@@ -11,10 +11,11 @@ import (
 )
 
 type App struct {
-	program *tea.Program
-	queue   chan tea.Msg
-	done    chan struct{}
-	dirty   atomic.Bool
+	program      *tea.Program
+	queue        chan tea.Msg
+	done         chan struct{}
+	dirty        atomic.Bool
+	threadsDirty atomic.Bool
 }
 
 func NewApp(ctx context.Context, s *store.Store, svc Services, cfg Config) *App {
@@ -28,8 +29,13 @@ func (a *App) forward() {
 	for {
 		select {
 		case msg := <-a.queue:
-			if _, ok := msg.(RefreshMsg); ok {
+			switch m := msg.(type) {
+			case RefreshMsg:
 				a.dirty.Store(false)
+			case ThreadRefreshMsg:
+				if m.ThreadID == 0 {
+					a.threadsDirty.Store(false)
+				}
 			}
 			a.program.Send(msg)
 		case <-a.done:
@@ -65,6 +71,26 @@ func (a *App) Notify() {
 	if !a.send(RefreshMsg{}, true) {
 		a.dirty.Store(false)
 	}
+}
+
+func (a *App) NotifyThreads() {
+	if a == nil || a.threadsDirty.Swap(true) {
+		return
+	}
+	if !a.send(ThreadRefreshMsg{}, true) {
+		a.threadsDirty.Store(false)
+	}
+}
+
+func (a *App) NotifyThread(threadID int64) {
+	if a == nil {
+		return
+	}
+	if threadID == 0 {
+		a.NotifyThreads()
+		return
+	}
+	a.send(ThreadRefreshMsg{ThreadID: threadID}, true)
 }
 
 func (a *App) Toast(message string) {

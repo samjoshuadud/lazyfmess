@@ -181,6 +181,16 @@ func (m Model) updateSession(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) updateNotices(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case RefreshMsg:
+		m.refreshMessages = true
+		if m.refreshQueued {
+			return m, nil
+		}
+		m.refreshQueued = true
+		return m, tea.Tick(refreshDelay, func(time.Time) tea.Msg { return refreshNowMsg{} })
+	case ThreadRefreshMsg:
+		if msg.ThreadID != 0 && msg.ThreadID == m.selectedID {
+			m.refreshMessages = true
+		}
 		if m.refreshQueued {
 			return m, nil
 		}
@@ -188,7 +198,12 @@ func (m Model) updateNotices(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Tick(refreshDelay, func(time.Time) tea.Msg { return refreshNowMsg{} })
 	case refreshNowMsg:
 		m.refreshQueued = false
-		return m, m.reload()
+		reloadMessages := m.refreshMessages
+		m.refreshMessages = false
+		if reloadMessages {
+			return m, m.reload()
+		}
+		return m, m.loadThreads
 	case toastExpiredMsg:
 		if msg.message != m.toast {
 			return m, nil

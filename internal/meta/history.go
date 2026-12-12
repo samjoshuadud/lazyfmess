@@ -304,7 +304,14 @@ func (c *Client) SyncThreadHistory(ctx context.Context, s *store.Store, thread s
 	return historyError(thread, res, err)
 }
 
-func (c *Client) SyncAllHistory(ctx context.Context, s *store.Store, progress func(done, total int)) error {
+type SyncProgress struct {
+	Done     int
+	Total    int
+	ThreadID int64
+	Changed  bool
+}
+
+func (c *Client) SyncAllHistory(ctx context.Context, s *store.Store, progress func(SyncProgress)) error {
 	if err := c.waitReady(ctx); err != nil {
 		return err
 	}
@@ -361,11 +368,11 @@ func syncAllThreads(
 	pagesPerChat int,
 	pagesPerRun int,
 	delay time.Duration,
-	progress func(done, total int),
+	progress func(SyncProgress),
 ) error {
 	if len(threads) == 0 {
 		if progress != nil {
-			progress(0, 0)
+			progress(SyncProgress{})
 		}
 		return nil
 	}
@@ -373,7 +380,7 @@ func syncAllThreads(
 		workers = 1
 	}
 	if progress != nil {
-		progress(0, len(threads))
+		progress(SyncProgress{Total: len(threads)})
 	}
 	type threadJob struct {
 		thread store.Thread
@@ -397,18 +404,18 @@ func syncAllThreads(
 	quota := &pageQuota{remaining: pagesPerRun}
 	var progressMu sync.Mutex
 	completed := skipped
-	reportProgress := func() {
+	reportProgress := func(threadID int64, changed bool) {
 		progressMu.Lock()
 		completed++
 		done := completed
 		if progress != nil {
-			progress(done, len(threads))
+			progress(SyncProgress{Done: done, Total: len(threads), ThreadID: threadID, Changed: changed})
 		}
 		progressMu.Unlock()
 	}
 	if skipped > 0 && progress != nil {
 		progressMu.Lock()
-		progress(completed, len(threads))
+		progress(SyncProgress{Done: completed, Total: len(threads)})
 		progressMu.Unlock()
 	}
 	var errMu sync.Mutex
@@ -430,7 +437,7 @@ func syncAllThreads(
 			return false
 		}
 		recordErr(historyError(job.thread, res, err))
-		reportProgress()
+		reportProgress(job.thread.ID, res.pages > 0)
 		if res.pages > 0 && delay > 0 && !quota.exhausted() {
 			select {
 			case <-ctx.Done():
@@ -476,7 +483,7 @@ func syncAllThreads(
 		return ctx.Err()
 	}
 	if progress != nil {
-		progress(len(threads), len(threads))
+		progress(SyncProgress{Done: len(threads), Total: len(threads)})
 	}
 	return errors.Join(errs...)
 }

@@ -32,6 +32,10 @@ type sendFinishedMsg struct {
 
 type RefreshMsg struct{}
 
+type ThreadRefreshMsg struct {
+	ThreadID int64
+}
+
 type toastExpiredMsg struct {
 	message string
 }
