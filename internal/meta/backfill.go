@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	historyPageDelay    = 300 * time.Millisecond
+	historyPageDelay    = 150 * time.Millisecond
 	historyPagesPerChat = 20
 	historyPagesPerRun  = 400
 )
@@ -63,7 +63,8 @@ func syncHistory(ctx context.Context, s *store.Store, thread store.Thread, fetch
 		res.failed += p.failed
 		return p, storeHistoryPage(ctx, s, thread, p.messages, p.reactions)
 	}
-	if found && have {
+	upToDate := thread.UpdatedAt.UnixMilli() > 0 && thread.UpdatedAt.UnixMilli() <= newest.UnixMilli()
+	if found && have && !upToDate {
 		before := now
 		for res.pages < budget {
 			p, err := page(before)

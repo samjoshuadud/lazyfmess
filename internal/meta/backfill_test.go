@@ -154,3 +154,79 @@ func TestSyncHistoryKeepsProgressOnErrors(t *testing.T) {
 		t.Fatal("historyError should be nil for a clean run")
 	}
 }
+
+func TestSyncHistorySkipsUpToDateHead(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		reachedStart bool
+		updatedAtMS  int64
+		extraTimes   []int64
+		wantCalls    int
+		wantFirst    int64
+		wantCount    int
+	}{
+		{
+			name:         "reached start and up to date",
+			reachedStart: true,
+			updatedAtMS:  4000,
+			wantCalls:    0,
+			wantCount:    4,
+		},
+		{
+			name:         "partial backfill and up to date",
+			reachedStart: false,
+			updatedAtMS:  4000,
+			wantCalls:    1,
+			wantFirst:    2000,
+			wantCount:    4,
+		},
+		{
+			name:         "reached start with newer activity",
+			reachedStart: true,
+			updatedAtMS:  6000,
+			extraTimes:   []int64{5000, 6000},
+			wantCalls:    2,
+			wantCount:    6,
+		},
+		{
+			name:         "unknown updated time still checks head",
+			reachedStart: true,
+			updatedAtMS:  0,
+			wantCalls:    1,
+			wantCount:    4,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			s := openStore(t)
+			a := archive(4)
+			if _, err := syncHistory(ctx, s, store.Thread{ID: 1, Title: "Dana"}, a.fetch, 10, 0); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			if !tt.reachedStart {
+				if err := s.SetHistoryState(ctx, 1, store.HistoryState{Before: time.UnixMilli(2000), ReachedStart: false}); err != nil {
+					t.Fatalf("SetHistoryState: %v", err)
+				}
+			}
+			a.times = append(a.times, tt.extraTimes...)
+			a.calls = nil
+			thread := store.Thread{ID: 1, Title: "Dana", UpdatedAt: time.UnixMilli(tt.updatedAtMS)}
+			res, err := syncHistory(ctx, s, thread, a.fetch, 10, 0)
+			if err != nil {
+				t.Fatalf("syncHistory: %v", err)
+			}
+			if res.pages != tt.wantCalls || len(a.calls) != tt.wantCalls {
+				t.Fatalf("pages %d calls %v, want %d", res.pages, a.calls, tt.wantCalls)
+			}
+			if tt.wantFirst != 0 && a.calls[0] != tt.wantFirst {
+				t.Fatalf("first call before=%d, want %d", a.calls[0], tt.wantFirst)
+			}
+			if got := messageCount(t, s); got != tt.wantCount {
+				t.Fatalf("messages %d, want %d", got, tt.wantCount)
+			}
+		})
+	}
+}

@@ -214,6 +214,9 @@ func (c *Client) SyncAllHistory(ctx context.Context, s *store.Store, progress fu
 		if err := historyError(thread, res, err); err != nil {
 			errs = append(errs, err)
 		}
+		if res.pages == 0 {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
